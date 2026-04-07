@@ -1,0 +1,234 @@
+# ===================================================================
+# PreferencePulse: Quick Demo Version
+# ===================================================================
+# Lightweight version for immediate testing
+# ===================================================================
+
+import sys
+import io
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+
+print("="*70)
+print(" PREFERENCEPULSE RECOMMENDER SYSTEM - QUICK DEMO")
+print("="*70)
+print()
+
+import os
+
+# Check if dataset exists, otherwise download
+if not os.path.exists("ml-100k"):
+    print("Downloading MovieLens dataset (this may take a minute)...")
+    import urllib.request
+    import zipfile
+    
+    url = "https://files.grouplens.org/datasets/movielens/ml-100k.zip"
+    urllib.request.urlretrieve(url, "ml-100k.zip")
+    
+    with zipfile.ZipFile("ml-100k.zip", 'r') as zip_ref:
+        zip_ref.extractall()
+    print("[OK] Dataset downloaded!\n")
+else:
+    print("[OK] Dataset found!\n")
+
+# Import libraries
+print("Loading libraries...")
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.decomposition import NMF
+import warnings
+warnings.filterwarnings('ignore')
+print("[OK] Libraries loaded!\n")
+
+# Load data
+print("Loading MovieLens 100k data...")
+ratings = pd.read_csv('ml-100k/u.data', sep='\t', 
+                     names=['user_id', 'item_id', 'rating', 'timestamp'])
+
+movies = pd.read_csv('ml-100k/u.item', sep='|', encoding='latin-1',
+                     names=['item_id', 'title', 'release_date', 'video_release_date',
+                           'imdb_url', 'unknown', 'Action', 'Adventure', 'Animation',
+                           'Children', 'Comedy', 'Crime', 'Documentary', 'Drama',
+                           'Fantasy', 'Film-Noir', 'Horror', 'Musical', 'Mystery',
+                           'Romance', 'Sci-Fi', 'Thriller', 'War', 'Western'])
+
+print(f"[OK] Loaded {len(ratings):,} ratings from {ratings['user_id'].nunique():,} users")
+print(f"[OK] Loaded {len(movies):,} movies\n")
+
+# Prepare genre data
+genre_cols = ['unknown', 'Action', 'Adventure', 'Animation', 'Children', 
+              'Comedy', 'Crime', 'Documentary', 'Drama', 'Fantasy', 
+              'Film-Noir', 'Horror', 'Musical', 'Mystery', 'Romance', 
+              'Sci-Fi', 'Thriller', 'War', 'Western']
+
+movies['genres'] = movies[genre_cols].apply(
+    lambda row: ' '.join([col for col in genre_cols if row[col] == 1]), axis=1)
+
+# Build Content-Based Model
+print("Building content-based model (TF-IDF + Cosine Similarity)...")
+tfidf = TfidfVectorizer(stop_words='english')
+tfidf_matrix = tfidf.fit_transform(movies['genres'].fillna(''))
+content_sim = cosine_similarity(tfidf_matrix, tfidf_matrix)
+print("[OK] Content model ready!\n")
+
+# Build Collaborative Filtering Model (Simplified)
+print("Building collaborative filtering model (NMF - reduced dataset)...")
+# Use subset for speed
+sample_users = ratings['user_id'].unique()[:200]  # First 200 users
+ratings_subset = ratings[ratings['user_id'].isin(sample_users)]
+
+# Create user-item matrix
+ui_matrix = ratings_subset.pivot_table(
+    index='user_id', columns='item_id', values='rating').fillna(0)
+
+# Train NMF
+nmf = NMF(n_components=15, init='random', random_state=42, max_iter=50)
+user_features = nmf.fit_transform(ui_matrix)
+item_features = nmf.components_
+predicted = np.dot(user_features, item_features)
+
+print(f"[OK] CF model trained on {len(ui_matrix)} users!\n")
+
+# Hybrid Recommendation Function
+def hybrid_recommend(user_id, n=10, cf_weight=0.6, cb_weight=0.4, decay=0.95):
+    """Generate hybrid recommendations with temporal weighting"""
+    
+    # Get user ratings
+    user_ratings = ratings[ratings['user_id'] == user_id]
+    if len(user_ratings) == 0:
+        return None
+    
+    # Items already rated
+    rated_items = set(user_ratings['item_id'])
+    unrated_items = list(set(movies['item_id']) - rated_items)
+    
+    # Collaborative scores
+    cf_scores = []
+    try:
+        user_idx = list(ui_matrix.index).index(user_id)
+        for item_id in unrated_items:
+            if item_id in ui_matrix.columns:
+                item_idx = list(ui_matrix.columns).index(item_id)
+                cf_scores.append(predicted[user_idx, item_idx])
+            else:
+                cf_scores.append(3.0)
+    except (ValueError, IndexError):
+        cf_scores = [3.0] * len(unrated_items)
+    
+    cf_scores = np.array(cf_scores)
+    
+    # Content-based scores with temporal weighting
+    cb_scores = []
+    sorted_ratings = user_ratings.sort_values('timestamp')
+    n_ratings = len(sorted_ratings)
+    weights = np.array([decay ** (n_ratings - i - 1) for i in range(n_ratings)])
+    weights = weights / weights.sum()
+    
+    for item_id in unrated_items:
+        item_idx = item_id - 1
+        weighted_sim = 0
+        total_weight = 0
+        
+        for w_idx, (_, row) in enumerate(sorted_ratings.iterrows()):
+            rated_idx = row['item_id'] - 1
+            sim = content_sim[item_idx, rated_idx]
+            rating = row['rating']
+            temp_weight = weights[w_idx]
+            
+            weighted_sim += sim * rating * temp_weight
+            total_weight += sim * temp_weight
+        
+        cb_scores.append(weighted_sim / total_weight if total_weight > 0 else 0)
+    
+    cb_scores = np.array(cb_scores)
+    
+    # Normalize
+    cf_norm = (cf_scores - cf_scores.min()) / (cf_scores.max() - cf_scores.min() + 1e-10)
+    cb_norm = (cb_scores - cb_scores.min()) / (cb_scores.max() - cb_scores.min() + 1e-10)
+    
+    # Hybrid score
+    hybrid_scores = cf_weight * cf_norm + cb_weight * cb_norm
+    
+    # Top N
+    top_idx = np.argsort(hybrid_scores)[::-1][:n]
+    top_items = [unrated_items[i] for i in top_idx]
+    
+    # Create result DataFrame
+    result = pd.DataFrame({
+        'item_id': top_items,
+        'hybrid_score': [hybrid_scores[i] for i in top_idx],
+        'cf_score': [cf_norm[i] for i in top_idx],
+        'cb_score': [cb_norm[i] for i in top_idx]
+    })
+    
+    result = result.merge(movies[['item_id', 'title', 'genres']], on='item_id')
+    return result
+
+# Example Usage
+print("="*70)
+print(" GENERATING RECOMMENDATIONS")
+print("="*70)
+print()
+
+# Select a test user
+test_user = 196  # User with many ratings
+user_history = ratings[ratings['user_id'] == test_user].merge(
+    movies[['item_id', 'title', 'genres']], on='item_id')
+user_history = user_history.sort_values('timestamp', ascending=False).head(5)
+
+print(f"USER {test_user} - RECENT RATING HISTORY:")
+print("-"*70)
+for _, row in user_history.iterrows():
+    print(f"★ {row['rating']:.0f}/5 - {row['title']}")
+    print(f"  {row['genres'][:60]}")
+print()
+
+# Get recommendations
+recommendations = hybrid_recommend(test_user, n=10, cf_weight=0.6, cb_weight=0.4, decay=0.95)
+
+print(f"TOP 10 RECOMMENDATIONS FOR USER {test_user}:")
+print(f"(CF Weight: 60%, CB Weight: 40%, Temporal Decay: 0.95)")
+print("-"*70)
+
+for i, (_, row) in enumerate(recommendations.iterrows()):
+    print(f"\n{i+1}. {row['title']}")
+    print(f"   Hybrid: {row['hybrid_score']:.3f} | CF: {row['cf_score']:.3f} | CB: {row['cb_score']:.3f}")
+    print(f"   Genres: {row['genres']}")
+
+print()
+print("="*70)
+print(" TESTING DYNAMIC PREFERENCE ADAPTATION")
+print("="*70)
+print()
+
+# Test different decay factors
+for decay in [0.5, 0.95]:
+    recs = hybrid_recommend(test_user, n=5, decay=decay)
+    label = "HIGH RECENT BIAS" if decay == 0.5 else "BALANCED"
+    print(f"\nDecay Factor: {decay} ({label})")
+    print("-"*40)
+    for i, (_, row) in enumerate(recs.iterrows()):
+        print(f"  {i+1}. {row['title'][:45]}")
+
+print()
+print("="*70)
+print(" SYSTEM SUMMARY")
+print("="*70)
+print()
+print("[OK] Dataset: MovieLens 100k")
+print(f"[OK] Total Ratings: {len(ratings):,}")
+print(f"[OK] Total Movies: {len(movies):,}")
+print(f"[OK] Total Users: {ratings['user_id'].nunique():,}")
+print()
+print("[OK] Collaborative Filtering: NMF Matrix Factorization")
+print("[OK] Content-Based: TF-IDF + Cosine Similarity")
+print("[OK] Hybrid: 60% CF + 40% CB (tunable)")
+print("[OK] Dynamic Adaptation: Exponential temporal decay weighting")
+print()
+print("="*70)
+print(" [SUCCESS] PREFERENCEPULSE DEMO COMPLETED SUCCESSFULLY!")
+print("="*70)
+print()
+print("To get recommendations for any user:")
+print("  hybrid_recommend(user_id, n=10, cf_weight=0.6, cb_weight=0.4, decay=0.95)")
